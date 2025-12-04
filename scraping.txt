@@ -1,0 +1,261 @@
+const ORDERS_SHEET_NAME = 'Sheet1';
+
+// MAIN TRIGGER
+function onFormSubmit(e) {
+  // Form response: [Timestamp, Answer]
+  const rawText = (e && e.values && e.values.length > 1) ? String(e.values[1]) : '';
+  if (!rawText) return;
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = ss.getSheetByName(ORDERS_SHEET_NAME);
+  if (!sheet) {
+    sheet = ss.insertSheet(ORDERS_SHEET_NAME);
+    sheet.appendRow([
+      "Platform","Order ID","Order Date","Customer Name",
+      "Address","Product","Qty","Price","Status","Last Updated"
+    ]);
+  }
+
+  const platform = detectPlatform(rawText);
+  let data;
+
+  if (platform === 'Amazon') {
+    data = parseAmazon(rawText);
+  } else if (platform === 'Flipkart') {
+    data = parseFlipkart(rawText);
+  } else if (platform === 'Meesho') {
+    data = parseMeesho(rawText);
+  } else if (platform === 'Myntra') {
+    data = parseMyntra(rawText);
+  } else if (platform === 'Shopsy') {
+    data = parseShopsy(rawText);
+  } else {
+    data = {orderId:'',orderDate:'',customerName:'',address:'',product:'',qty:'',price:'',status:'Unknown'};
+  }
+
+  if (!data || !data.orderId) {
+    // agar orderId na mile to row skip kar do (ya chaho to Unknown platform ke naam se daal sakte ho)
+    Logger.log('Could not parse order details for platform: ' + platform);
+    return;
+  }
+
+  const row = [
+    platform,
+    data.orderId || '',
+    data.orderDate || '',
+    data.customerName || '',
+    data.address || '',
+    data.product || '',
+    data.qty || '',
+    data.price || '',
+    data.status || '',
+    new Date()
+  ];
+
+  sheet.appendRow(row);
+}
+
+// ------------ PLATFORM DETECT ------------
+function detectPlatform(text) {
+  const t = text.toLowerCase();
+  if (t.includes('amazon.in')) return 'Amazon';
+  if (t.includes('flipkart')) return 'Flipkart';
+  if (t.includes('shopsy')) return 'Shopsy';
+  if (t.includes('myntra')) return 'Myntra';
+  if (t.includes('meesho')) return 'Meesho';
+  return 'Unknown';
+}
+
+// ------------ AMAZON ------------
+function parseAmazon(text) {
+  const t = text.replace(/\r/g,'');
+  const orderLine = t.match(/Order placed\s+([0-9]{1,2}\s+\w+\s+\d{4})\s+Order number\s*([0-9-]+)/i);
+  const orderDate = orderLine ? orderLine[1].trim() : '';
+  const orderId   = orderLine ? orderLine[2].trim() : '';
+
+  const shipBlock = t.match(/Ship to\s+([\s\S]*?)Payment method/i);
+  let customerName = '', address = '';
+  if (shipBlock) {
+    const lines = shipBlock[1].split('\n').map(l=>l.trim()).filter(l=>l);
+    if (lines.length > 0) customerName = lines[0];
+    if (lines.length > 1) address = lines.slice(1).join(', ');
+  }
+
+  const grand = t.match(/Grand Total:\s*₹?\s*([0-9.,]+)/i);
+  const price = grand ? grand[1].replace(/,/g,'').trim() : '';
+
+  let product = '';
+  const prodBlock = t.match(/Arriving[^\n]*\n([\s\S]*?)\nSold by:/i);
+  if (prodBlock) {
+    const pl = prodBlock[1].split('\n').map(l=>l.trim()).filter(l=>l);
+    if (pl.length) product = pl[pl.length-1];
+  }
+
+  let status = 'Ordered';
+  if (/Delivered/i.test(t)) status = 'Delivered';
+  else if (/Arriving|Shipped|Out for delivery/i.test(t)) status = 'In Transit';
+  else if (/Return (initiated|requested|picked up|completed)/i.test(t)) status = 'Return';
+  else if (/Cancelled/i.test(t)) status = 'Cancelled';
+
+  return {orderId, orderDate, customerName, address, product, qty:'', price, status};
+}
+
+// ------------ FLIPKART / SHOPSY ------------
+// ------------ FLIPKART / SHOPSY ------------
+function parseFlipkart(text) {
+  const t = text.replace(/\r/g, '');
+
+  // 🔹 Order ID  (jaise OD336160307437043400)
+  let orderId = '';
+  const idMatch = t.match(/(OD[0-9]{10,})/i);
+  if (idMatch) {
+    orderId = idMatch[1].trim();
+  }
+
+  // 🔹 Order Date  (line: "Your Order has been placed., Wed 3rd Dec")
+  let orderDate = '';
+  const dateMatch = t.match(/Your Order has been placed\.,?\s*([A-Za-z0-9 ]+)/i);
+  if (dateMatch) {
+    orderDate = dateMatch[1].trim();
+  }
+
+  // 🔹 Delivery details block  (between "Delivery details" and "Price details")
+  let customerName = '';
+  let address = '';
+
+  const addrBlockMatch = t.match(/Delivery details([\s\S]*?)Price details/i);
+  if (addrBlockMatch) {
+    let lines = addrBlockMatch[1]
+      .split('\n')
+      .map(l => l.trim())
+      .filter(l => l && l.toLowerCase() !== 'home'); // "Home" line hata di
+
+    // phone number line (10 digits) ko nikaal do
+    const phoneIndex = lines.findIndex(l => /\d{10}/.test(l));
+    if (phoneIndex !== -1) {
+      lines.splice(phoneIndex, 1);
+    }
+
+    if (lines.length > 0) {
+      // last line = customer name
+      customerName = lines[lines.length - 1];
+      if (lines.length > 1) {
+        // baaki sab = address
+        address = lines.slice(0, -1).join(', ');
+      }
+    }
+  }
+
+  // 🔹 Product name  (OD line ke turant baad wali line, jaise "Beanie Cap")
+  let product = '';
+  const prodMatch = t.match(/OD[0-9]{10,}\s*\n([\s\S]*?)\n/i);
+  if (prodMatch) {
+    product = prodMatch[1].trim();
+  }
+
+  // 🔹 Total amount
+  let price = '';
+  const priceMatch = t.match(/Total amount\s*₹\s*([0-9,]+)/i);
+  if (priceMatch) {
+    price = priceMatch[1].replace(/,/g, '').trim();
+  }
+
+  // 🔹 Status
+  let status = 'Ordered';
+  if (/Delivered/i.test(t)) {
+    status = 'Delivered';
+  } else if (/Out for delivery/i.test(t)) {
+    status = 'Out for delivery';
+  } else if (/Shipped/i.test(t)) {
+    status = 'Shipped';
+  } else if (/Order Confirmed/i.test(t)) {
+    status = 'Order Confirmed';
+  }
+
+  return {
+    orderId,
+    orderDate,
+    customerName,
+    address,
+    product,
+    qty: '',
+    price,
+    status
+  };
+}
+
+// Shopsy ka UI Flipkart jaisa hi hai, isliye same parser use karenge
+function parseShopsy(text) {
+  return parseFlipkart(text);
+}
+
+
+// ------------ MEESHO ------------
+function parseMeesho(text) {
+  const t = text.replace(/\r/g,'');
+
+  const orderIdMatch = t.match(/Order ID\s*[:\-]?\s*([A-Z0-9-]+)/i);
+  const dateMatch    = t.match(/Ordered on\s*([A-Za-z0-9 ,]+)/i);
+
+  const addrBlock = t.match(/Delivery Address\s*([\s\S]*?)(?:Phone|Payment)/i);
+  let customerName = '', address = '';
+  if (addrBlock) {
+    const lines = addrBlock[1].split('\n').map(l=>l.trim()).filter(l=>l);
+    if (lines.length>0) customerName = lines[0];
+    if (lines.length>1) address = lines.slice(1).join(', ');
+  }
+
+  const priceMatch = t.match(/Total Amount\s*₹\s*([0-9,]+)/i);
+  const productMatch = t.match(/Item Details[\s\S]*?\n([\s\S]*?)\n/i);
+
+  let status = 'Ordered';
+  if (/Delivered/i.test(t)) status = 'Delivered';
+  else if (/Return (initiated|picked up|completed)/i.test(t)) status = 'Return';
+  else if (/Cancelled/i.test(t)) status = 'Cancelled';
+
+  return {
+    orderId: orderIdMatch ? orderIdMatch[1].trim() : '',
+    orderDate: dateMatch ? dateMatch[1].trim() : '',
+    customerName,
+    address,
+    product: productMatch ? productMatch[1].trim() : '',
+    qty: '',
+    price: priceMatch ? priceMatch[1].replace(/,/g,'').trim() : '',
+    status
+  };
+}
+
+// ------------ MYNTRA ------------
+function parseMyntra(text) {
+  const t = text.replace(/\r/g,'');
+
+  const orderIdMatch = t.match(/Order\s*#\s*([A-Z0-9-]+)/i);
+  const dateMatch    = t.match(/Order Date\s*[:\-]?\s*([A-Za-z0-9 ,]+)/i);
+
+  const addrBlock = t.match(/Ship To\s*([\s\S]*?)(?:Phone|Payment)/i);
+  let customerName = '', address = '';
+  if (addrBlock) {
+    const lines = addrBlock[1].split('\n').map(l=>l.trim()).filter(l=>l);
+    if (lines.length>0) customerName = lines[0];
+    if (lines.length>1) address = lines.slice(1).join(', ');
+  }
+
+  const priceMatch = t.match(/Total\s*₹\s*([0-9,]+)/i);
+  const productMatch = t.match(/Item Details[\s\S]*?\n([\s\S]*?)\n/i);
+
+  let status = 'Ordered';
+  if (/Delivered/i.test(t)) status = 'Delivered';
+  else if (/Return (initiated|picked up|completed)/i.test(t)) status = 'Return';
+  else if (/Cancelled/i.test(t)) status = 'Cancelled';
+
+  return {
+    orderId: orderIdMatch ? orderIdMatch[1].trim() : '',
+    orderDate: dateMatch ? dateMatch[1].trim() : '',
+    customerName,
+    address,
+    product: productMatch ? productMatch[1].trim() : '',
+    qty: '',
+    price: priceMatch ? priceMatch[1].replace(/,/g,'').trim() : '',
+    status
+  };
+}
